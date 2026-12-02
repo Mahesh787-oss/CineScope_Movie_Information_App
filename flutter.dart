@@ -8,36 +8,28 @@ void main() {
 }
 
 class MovieApp extends StatelessWidget {
-  const MovieApp({Key? key}) : super(key: key);
+  const MovieApp({super.key});
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      debugShowCheckedModeBanner: false,
       title: 'CineScope',
       theme: ThemeData(
-        primarySwatch: Colors.red,
-        brightness: Brightness.dark,
-        scaffoldBackgroundColor: const Color(0xFF0A0A0A),
-        cardTheme: widget(
-          child: CardTheme(
-            elevation: 8,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(16),
-            ),
-          ),
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: Colors.red,
+          brightness: Brightness.dark,
         ),
+        scaffoldBackgroundColor: const Color(0xFF0A0A0A),
+        useMaterial3: true,
       ),
       home: const MovieSearchScreen(),
     );
   }
-
-  CardThemeData? widget({required CardTheme child}) {
-    return null;
-  }
 }
 
 class MovieSearchScreen extends StatefulWidget {
-  const MovieSearchScreen({Key? key}) : super(key: key);
+  const MovieSearchScreen({super.key});
 
   @override
   State<MovieSearchScreen> createState() => _MovieSearchScreenState();
@@ -60,20 +52,21 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
   late AnimationController _animationController;
   late Animation<double> _fadeAnimation;
 
-  final String omdbApiKey = 'fe138e9';
-  final String tmdbApiKey = '889fb29dbf04445ffc3681f089b00f90';
+  // Supply these at build time with --dart-define. Values compiled into a
+  // Flutter Web app are still visible to users; use a server-side proxy for
+  // credentials that must remain private.
+  static const String _omdbApiKey = String.fromEnvironment('OMDB_API_KEY');
+  static const String _tmdbApiKey = String.fromEnvironment('TMDB_API_KEY');
 
   // OTT platform mapping
   final Map<String, Map<String, String>> _ottPlatforms = {
     'They Call Him OG': {
       'platform': 'Netflix',
       'color': '#E50914',
-      'icon': 'assets/netflix.png', // You'll need to add these assets
     },
     'Louis Menkins': {
       'platform': 'Amazon Prime',
       'color': '#00A8E1',
-      'icon': 'assets/prime.png',
     },
     // Add more movie-OTT mappings as needed
   };
@@ -107,11 +100,21 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
       _tmdbData = null;
       _wikiData = null;
       _searchResults = null;
+      _errorMessage = null;
     });
   }
 
   Future<void> searchMovie(String movieName) async {
-    if (movieName.isEmpty) return;
+    final query = movieName.trim();
+    if (query.isEmpty) return;
+
+    if (_tmdbApiKey.isEmpty) {
+      setState(() {
+        _errorMessage = 'TMDB API key is missing. Configure TMDB_API_KEY when building the app.';
+        _showMainPage = false;
+      });
+      return;
+    }
 
     setState(() {
       _isLoading = true;
@@ -129,90 +132,105 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
     });
 
     try {
-      final searchResponse = await http.get(
-        Uri.parse(
-            'https://api.themoviedb.org/3/search/movie?api_key=$tmdbApiKey&query=${Uri.encodeComponent(movieName)}'),
-      ).timeout(const Duration(seconds: 10));
+      final searchUri = Uri.https(
+        'api.themoviedb.org',
+        '/3/search/movie',
+        {'api_key': _tmdbApiKey, 'query': query},
+      );
+      final response = await http.get(searchUri).timeout(const Duration(seconds: 15));
 
-      if (searchResponse.statusCode == 200) {
-        final searchData = json.decode(searchResponse.body);
-        if (searchData['results'] != null && searchData['results'].isNotEmpty) {
-          final results = searchData['results'] as List;
-          
-          if (results.length > 1) {
-            setState(() {
-              _searchResults = results.take(10).toList();
-              _showingSearchResults = true;
-              _showMainPage = false;
-            });
-          } else {
-            await _loadMovieById(results[0]['id'] as int);
-          }
-        } else {
-          setState(() {
-            _errorMessage = 'No movies found. Try a different search term.';
-          });
+      if (!mounted) return;
+      if (response.statusCode != 200) {
+        throw Exception('TMDB search failed (${response.statusCode}). Check the API key and try again.');
+      }
+
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic> || decoded['results'] is! List) {
+        throw const FormatException('Unexpected response from TMDB.');
+      }
+
+      final results = decoded['results'] as List;
+      if (results.isEmpty) {
+        setState(() => _errorMessage = 'No movies found. Try a different search term.');
+      } else if (results.length > 1) {
+        setState(() {
+          _searchResults = results.take(10).toList();
+          _showingSearchResults = true;
+          _showMainPage = false;
+        });
+      } else {
+        final first = results.first;
+        if (first is! Map || first['id'] is! int) {
+          throw const FormatException('TMDB returned an invalid movie result.');
         }
+        await _loadMovieById(first['id'] as int);
+      }
+    } on FormatException {
+      if (mounted) {
+        setState(() => _errorMessage = 'The movie service returned an unexpected response. Please try again.');
       }
     } catch (e) {
-      setState(() {
-        _errorMessage = 'Connection error. Please check your internet.';
-      });
+      if (mounted) {
+        setState(() => _errorMessage = 'Could not search movies. Check your connection and TMDB API key.');
+        debugPrint('Movie search error: $e');
+      }
     } finally {
-      setState(() {
-        _isLoading = false;
-      });
+      if (mounted) setState(() => _isLoading = false);
     }
   }
 
   Future<void> _loadMovieById(int movieId) async {
+    if (!mounted) return;
     setState(() {
       _isLoading = true;
+      _errorMessage = null;
       _showingSearchResults = false;
       _showMainPage = false;
     });
 
     try {
-      await _fetchTMDBDataById(movieId);
+      final loaded = await _fetchTMDBDataById(movieId);
+      if (!loaded) throw Exception('Unable to load movie details from TMDB.');
+
       await _fetchOMDBData();
       await _fetchWikipediaData();
-      
+      if (!mounted) return;
+
       setState(() {
         _showingDetails = true;
         _showMainPage = false;
       });
       _animationController.forward(from: 0);
     } catch (e) {
-      setState(() {
-        _errorMessage = 'Error loading movie details';
-      });
+      if (mounted) {
+        setState(() => _errorMessage = 'Could not load movie details. Please try another movie.');
+        debugPrint('Movie details error: $e');
+      }
     } finally {
-      setState(() {
-        _isLoading = false;
-      });
+      if (mounted) setState(() => _isLoading = false);
     }
   }
 
   Future<void> _fetchOMDBData() async {
-    if (_tmdbData?['imdb_id'] == null) return;
-    
-    _imdbId = _tmdbData!['imdb_id'] as String;
-    
-    try {
-      final response = await http.get(
-        Uri.parse('https://www.omdbapi.com/?apikey=$omdbApiKey&i=$_imdbId'),
-      ).timeout(const Duration(seconds: 10));
+    final imdbId = _tmdbData?['imdb_id'];
+    if (imdbId is! String || imdbId.isEmpty) return;
 
-      if (response.statusCode == 200) {
-        final data = json.decode(response.body);
-        if (data['Response'] == 'True') {
-          setState(() {
-            _movieData = data;
-          });
-        }
+    _imdbId = imdbId;
+    if (_omdbApiKey.isEmpty) return;
+    try {
+      final uri = Uri.https('www.omdbapi.com', '/', {
+        'apikey': _omdbApiKey,
+        'i': imdbId,
+      });
+      final response = await http.get(uri).timeout(const Duration(seconds: 15));
+      if (!mounted || response.statusCode != 200) return;
+
+      final decoded = jsonDecode(response.body);
+      if (decoded is Map<String, dynamic> && decoded['Response'] == 'True') {
+        setState(() => _movieData = decoded);
       }
     } catch (e) {
-      print('OMDB Error: $e');
+      debugPrint('OMDb request failed: $e');
     }
   }
 
@@ -220,7 +238,8 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
     if (_tmdbData == null) return;
     
     final movieTitle = _tmdbData!['title'] as String;
-    final year = (_tmdbData!['release_date'] as String?)?.substring(0, 4) ?? '';
+    final releaseDate = _tmdbData!['release_date'] as String?;
+    final year = (releaseDate != null && releaseDate.length >= 4) ? releaseDate.substring(0, 4) : '';
     
     try {
       // Try multiple search variations
@@ -313,6 +332,7 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
                     }
                   }
                   
+                  if (!mounted) return;
                   setState(() {
                     _wikiData = {
                       ...pageData,
@@ -326,12 +346,12 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
             }
           }
         } catch (e) {
-          print('Wikipedia search attempt failed for "$query": $e');
+          debugPrint('Wikipedia search attempt failed for "$query": $e');
           continue; // Try next query
         }
       }
     } catch (e) {
-      print('Wikipedia Error: $e');
+      debugPrint('Wikipedia Error: $e');
     }
   }
 
@@ -347,40 +367,50 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
   }
 
   Future<bool> _fetchTMDBDataById(int movieId) async {
-    try {
-      final detailsResponse = await http.get(
-        Uri.parse('https://api.themoviedb.org/3/movie/$movieId?api_key=$tmdbApiKey'),
-      ).timeout(const Duration(seconds: 10));
-      
-      final creditsResponse = await http.get(
-        Uri.parse('https://api.themoviedb.org/3/movie/$movieId/credits?api_key=$tmdbApiKey'),
-      ).timeout(const Duration(seconds: 10));
-      
-      final reviewsResponse = await http.get(
-        Uri.parse('https://api.themoviedb.org/3/movie/$movieId/reviews?api_key=$tmdbApiKey'),
-      ).timeout(const Duration(seconds: 10));
+    if (_tmdbApiKey.isEmpty) return false;
 
-      final details = json.decode(detailsResponse.body);
-      final creditsData = json.decode(creditsResponse.body);
-      final reviewsData = json.decode(reviewsResponse.body);
-      
+    try {
+      final base = 'https://api.themoviedb.org/3/movie/$movieId';
+      final responses = await Future.wait([
+        http.get(Uri.parse('$base?api_key=$_tmdbApiKey')).timeout(const Duration(seconds: 15)),
+        http.get(Uri.parse('$base/credits?api_key=$_tmdbApiKey')).timeout(const Duration(seconds: 15)),
+        http.get(Uri.parse('$base/reviews?api_key=$_tmdbApiKey')).timeout(const Duration(seconds: 15)),
+      ]);
+
+      if (responses.any((response) => response.statusCode != 200)) {
+        debugPrint('TMDB details request failed: ${responses.map((r) => r.statusCode).toList()}');
+        return false;
+      }
+
+      final details = jsonDecode(responses[0].body);
+      final creditsData = jsonDecode(responses[1].body);
+      final reviewsData = jsonDecode(responses[2].body);
+      if (details is! Map<String, dynamic> ||
+          creditsData is! Map<String, dynamic> ||
+          reviewsData is! Map<String, dynamic>) {
+        return false;
+      }
+
+      final castList = creditsData['cast'];
+      final reviewList = reviewsData['results'];
+      final positiveReviews = reviewList is List
+          ? reviewList.where((review) {
+              if (review is! Map) return false;
+              final authorDetails = review['author_details'];
+              final rating = authorDetails is Map ? authorDetails['rating'] : null;
+              return rating is num && rating >= 7;
+            }).take(5).toList()
+          : <dynamic>[];
+
+      if (!mounted) return false;
       setState(() {
         _tmdbData = details;
-        _cast = creditsData['cast']?.take(15).toList();
-        
-        // Filter only positive reviews (rating >= 7)
-        final allReviews = reviewsData['results'] as List<dynamic>?;
-        if (allReviews != null) {
-          _reviews = allReviews.where((review) {
-            final rating = review['author_details']?['rating'];
-            return rating != null && rating >= 7;
-          }).take(5).toList();
-        }
+        _cast = castList is List ? castList.take(15).toList() : <dynamic>[];
+        _reviews = positiveReviews;
       });
-      
       return true;
     } catch (e) {
-      print('TMDB Error: $e');
+      debugPrint('TMDB details error: $e');
       return false;
     }
   }
@@ -388,9 +418,7 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
   Future<void> _launchIMDBTrailer() async {
     if (_imdbId != null) {
       final url = Uri.parse('https://www.imdb.com/title/$_imdbId/');
-      if (await canLaunchUrl(url)) {
-        await launchUrl(url, mode: LaunchMode.externalApplication);
-      }
+      await launchUrl(url, mode: LaunchMode.externalApplication);
     }
   }
 
@@ -420,13 +448,11 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
         final data = json.decode(response.body);
         if (data[3] != null && (data[3] as List).isNotEmpty) {
           final wikiUrl = Uri.parse(data[3][0] as String);
-          if (await canLaunchUrl(wikiUrl)) {
-            await launchUrl(wikiUrl, mode: LaunchMode.externalApplication);
-          }
+          await launchUrl(wikiUrl, mode: LaunchMode.externalApplication);
         }
       }
     } catch (e) {
-      print('Error launching Wikipedia: $e');
+      debugPrint('Error launching Wikipedia: $e');
     }
   }
 
@@ -494,7 +520,7 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
         gradient: LinearGradient(
           colors: [
             // ignore: deprecated_member_use
-            Colors.red.shade900.withOpacity(0.3),
+            Colors.red.shade900.withValues(alpha: 0.3),
             Colors.transparent,
           ],
           begin: Alignment.topCenter,
@@ -531,7 +557,7 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                 decoration: BoxDecoration(
                   // ignore: deprecated_member_use
-                  color: Colors.red.shade900.withOpacity(0.3),
+                  color: Colors.red.shade900.withValues(alpha: 0.3),
                   borderRadius: BorderRadius.circular(20),
                   border: Border.all(color: Colors.red.shade800),
                 ),
@@ -550,14 +576,14 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
             Container(
               decoration: BoxDecoration(
                 // ignore: deprecated_member_use
-                color: Colors.black.withOpacity(0.3),
+                color: Colors.black.withValues(alpha: 0.3),
                 borderRadius: BorderRadius.circular(30),
                 // ignore: deprecated_member_use
-                border: Border.all(color: Colors.red.shade900.withOpacity(0.5)),
+                border: Border.all(color: Colors.red.shade900.withValues(alpha: 0.5)),
                 boxShadow: [
                   BoxShadow(
                     // ignore: deprecated_member_use
-                    color: Colors.red.shade900.withOpacity(0.3),
+                    color: Colors.red.shade900.withValues(alpha: 0.3),
                     blurRadius: 20,
                     spreadRadius: 2,
                   ),
@@ -608,9 +634,9 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
                 gradient: LinearGradient(
                   colors: [
                     // ignore: deprecated_member_use
-                    Colors.red.shade900.withOpacity(0.5),
+                    Colors.red.shade900.withValues(alpha: 0.5),
                     // ignore: deprecated_member_use
-                    Colors.red.shade700.withOpacity(0.3),
+                    Colors.red.shade700.withValues(alpha: 0.3),
                   ],
                   begin: Alignment.topLeft,
                   end: Alignment.bottomRight,
@@ -619,7 +645,7 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
                 boxShadow: [
                   BoxShadow(
                     // ignore: deprecated_member_use
-                    color: Colors.red.shade900.withOpacity(0.3),
+                    color: Colors.red.shade900.withValues(alpha: 0.3),
                     blurRadius: 20,
                     spreadRadius: 5,
                   ),
@@ -664,7 +690,7 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
               padding: const EdgeInsets.all(20),
               decoration: BoxDecoration(
                 // ignore: deprecated_member_use
-                color: Colors.grey[900]!.withOpacity(0.5),
+                color: Colors.grey[900]!.withValues(alpha: 0.5),
                 borderRadius: BorderRadius.circular(16),
                 border: Border.all(color: Colors.grey[800]!),
               ),
@@ -741,7 +767,7 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
                 boxShadow: [
                   BoxShadow(
                     // ignore: deprecated_member_use
-                    color: Colors.red.shade900.withOpacity(0.5),
+                    color: Colors.red.shade900.withValues(alpha: 0.5),
                     blurRadius: 20,
                     spreadRadius: 5,
                   ),
@@ -809,7 +835,7 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
         boxShadow: [
           BoxShadow(
             // ignore: deprecated_member_use
-            color: Colors.black.withOpacity(0.3),
+            color: Colors.black.withValues(alpha: 0.3),
             blurRadius: 8,
             offset: const Offset(0, 4),
           ),
@@ -824,7 +850,7 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
                 // ignore: deprecated_member_use
-                color: Colors.red.shade900.withOpacity(0.3),
+                color: Colors.red.shade900.withValues(alpha: 0.3),
                 borderRadius: BorderRadius.circular(12),
               ),
               child: Icon(icon, color: Colors.red.shade400, size: 28),
@@ -869,7 +895,7 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
                   gradient: RadialGradient(
                     colors: [
                       // ignore: deprecated_member_use
-                      Colors.red.shade900.withOpacity(0.3),
+                      Colors.red.shade900.withValues(alpha: 0.3),
                       Colors.transparent,
                     ],
                   ),
@@ -946,7 +972,7 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           // ignore: deprecated_member_use
-          Icon(Icons.movie_filter, size: 120, color: Colors.red.shade900.withOpacity(0.5)),
+          Icon(Icons.movie_filter, size: 120, color: Colors.red.shade900.withValues(alpha: 0.5)),
           const SizedBox(height: 24),
           Text(
             'Discover Movies',
@@ -977,10 +1003,10 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
           margin: const EdgeInsets.all(16),
           decoration: BoxDecoration(
             // ignore: deprecated_member_use
-            color: Colors.red.shade900.withOpacity(0.2),
+            color: Colors.red.shade900.withValues(alpha: 0.2),
             borderRadius: BorderRadius.circular(12),
             // ignore: deprecated_member_use
-            border: Border.all(color: Colors.red.shade900.withOpacity(0.5)),
+            border: Border.all(color: Colors.red.shade900.withValues(alpha: 0.5)),
           ),
           child: Row(
             children: [
@@ -1027,16 +1053,16 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
         gradient: LinearGradient(
           colors: [
             // ignore: deprecated_member_use
-            Colors.grey[900]!.withOpacity(0.5),
+            Colors.grey[900]!.withValues(alpha: 0.5),
             // ignore: deprecated_member_use
-            Colors.grey[900]!.withOpacity(0.3),
+            Colors.grey[900]!.withValues(alpha: 0.3),
           ],
         ),
         border: Border.all(color: Colors.grey[800]!),
         boxShadow: [
           BoxShadow(
             // ignore: deprecated_member_use
-            color: Colors.black.withOpacity(0.5),
+            color: Colors.black.withValues(alpha: 0.5),
             blurRadius: 10,
             offset: const Offset(0, 4),
           ),
@@ -1048,9 +1074,9 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
           onTap: () => _loadMovieById(movie['id'] as int),
           borderRadius: BorderRadius.circular(16),
           // ignore: deprecated_member_use
-          splashColor: Colors.red.shade900.withOpacity(0.3),
+          splashColor: Colors.red.shade900.withValues(alpha: 0.3),
           // ignore: deprecated_member_use
-          highlightColor: Colors.red.shade900.withOpacity(0.1),
+          highlightColor: Colors.red.shade900.withValues(alpha: 0.1),
           child: Padding(
             padding: const EdgeInsets.all(12),
             child: Row(
@@ -1227,7 +1253,7 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
                       boxShadow: [
                         BoxShadow(
                           // ignore: deprecated_member_use
-                          color: Colors.black.withOpacity(0.7),
+                          color: Colors.black.withValues(alpha: 0.7),
                           blurRadius: 20,
                           spreadRadius: 5,
                         ),
@@ -1349,10 +1375,10 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       decoration: BoxDecoration(
         // ignore: deprecated_member_use
-        color: color.withOpacity(0.2),
+        color: color.withValues(alpha: 0.2),
         borderRadius: BorderRadius.circular(20),
         // ignore: deprecated_member_use
-        border: Border.all(color: color.withOpacity(0.5)),
+        border: Border.all(color: color.withValues(alpha: 0.5)),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -1386,7 +1412,7 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
               subtitle,
               style: TextStyle(
                 // ignore: deprecated_member_use
-                color: color.withOpacity(0.8),
+                color: color.withValues(alpha: 0.8),
                 fontSize: 10,
               ),
             ),
@@ -1430,15 +1456,15 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
       runSpacing: 12,
       children: [
         if (releaseDate != null && releaseDate.isNotEmpty) ...[
-          _buildInfoChip(Icons.calendar_today, '${releaseDate.substring(0, 4)}'),
+          _buildInfoChip(Icons.calendar_today, releaseDate.length >= 4 ? releaseDate.substring(0, 4) : releaseDate),
         ],
         if (runtime != null && runtime > 0) ...[
-          _buildInfoChip(Icons.schedule, '${runtime} min'),
+          _buildInfoChip(Icons.schedule, '$runtime min'),
         ],
         if (genres != null && genres.isNotEmpty) ...[
           ...genres.take(3).map((genre) {
             return _buildInfoChip(Icons.category, genre['name'] as String);
-          }).toList(),
+          }),
         ],
         if (budget != null && budget > 0) ...[
           _buildInfoChip(Icons.attach_money, '\$${(budget / 1000000).toStringAsFixed(1)}M'),
@@ -1491,7 +1517,7 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
           padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
             // ignore: deprecated_member_use
-            color: Colors.grey[900]!.withOpacity(0.5),
+            color: Colors.grey[900]!.withValues(alpha: 0.5),
             borderRadius: BorderRadius.circular(12),
             border: Border.all(color: Colors.grey[800]!),
           ),
@@ -1634,7 +1660,7 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         // ignore: deprecated_member_use
-        color: Colors.grey[900]!.withOpacity(0.5),
+        color: Colors.grey[900]!.withValues(alpha: 0.5),
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: Colors.grey[800]!),
       ),
@@ -1700,7 +1726,7 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
             padding: const EdgeInsets.all(16),
             decoration: BoxDecoration(
               // ignore: deprecated_member_use
-              color: Colors.grey[900]!.withOpacity(0.5),
+              color: Colors.grey[900]!.withValues(alpha: 0.5),
               borderRadius: BorderRadius.circular(12),
               border: Border.all(color: Colors.grey[800]!),
             ),
@@ -1724,7 +1750,7 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
                     padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(
                       // ignore: deprecated_member_use
-                      color: Colors.blue.shade900.withOpacity(0.3),
+                      color: Colors.blue.shade900.withValues(alpha: 0.3),
                       borderRadius: BorderRadius.circular(8),
                       border: Border.all(color: Colors.blue.shade800),
                     ),
@@ -1760,7 +1786,7 @@ class _MovieSearchScreenState extends State<MovieSearchScreen> with SingleTicker
                     padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(
                       // ignore: deprecated_member_use
-                      color: Colors.green.shade900.withOpacity(0.3),
+                      color: Colors.green.shade900.withValues(alpha: 0.3),
                       borderRadius: BorderRadius.circular(8),
                       border: Border.all(color: Colors.green.shade800),
                     ),
